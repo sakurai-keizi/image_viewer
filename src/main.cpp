@@ -306,7 +306,10 @@ public:
         for (int d : {direction_, -direction_}) {
             const int i = ((current_ + d) % n + n) % n;
             if (textures_.count(i)) continue;
-            if (ensureTexture(i)) return true;
+            if (const Texture* t = ensureTexture(i)) {
+                makeResident(*t);
+                return true;
+            }
         }
         return false;
     }
@@ -525,6 +528,16 @@ private:
         layout(t, ow, oh);
         const SDL_FRect dst{origin_x_, origin_y_, t.width * scale_, t.height * scale_};
         SDL_RenderCopyF(renderer_, t.texture, nullptr, &dst);
+    }
+
+    // NVIDIA の OpenGL ドライバは、テクスチャに渡した画素をいったん CPU 側に複製し、
+    // 初めて描画されたときに GPU へ送る。隣の画像を描かずに置いておくと、複製分（24MP で約 91MiB）
+    // がメモリに残り、切り替えた瞬間に GPU への転送（約 10〜14ms）が起きる。
+    // 1 ピクセルだけ描いて今のうちに GPU へ送らせる。描いた点は次の描画の Clear で消える
+    void makeResident(const Texture& t) {
+        const SDL_Rect dot{0, 0, 1, 1};
+        SDL_RenderCopy(renderer_, t.texture, nullptr, &dot);
+        SDL_RenderFlush(renderer_);
     }
 
     const Texture* ensureTexture(int index) {
