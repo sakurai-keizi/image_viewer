@@ -153,6 +153,20 @@ private:
 
 std::shared_ptr<Image> decodeView(const ByteView& data, int max_dim, std::string& error);
 
+enum class Format { Unknown, Jpeg, Png, Webp, Bmp };
+
+// 判定に必要な先頭バイト数
+constexpr size_t kSignatureBytes = 12;
+
+// 拡張子が実体と違うファイルも多いので、形式はマジックナンバーで判定する
+Format detectFormat(const uint8_t* d, size_t n) {
+    if (n >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF) return Format::Jpeg;
+    if (n >= 8 && std::memcmp(d, "\x89PNG\r\n\x1a\n", 8) == 0) return Format::Png;
+    if (n >= 12 && std::memcmp(d, "RIFF", 4) == 0 && std::memcmp(d + 8, "WEBP", 4) == 0) return Format::Webp;
+    if (n >= 2 && d[0] == 'B' && d[1] == 'M') return Format::Bmp;
+    return Format::Unknown;
+}
+
 // 整数倍率の平均（ボックスフィルタ）で縮小する。テクスチャ上限を超える巨大画像用
 std::shared_ptr<Image> downscaleToFit(std::shared_ptr<Image> src, int max_dim) {
     const int longest = std::max(src->width, src->height);
@@ -501,6 +515,15 @@ bool isSupportedImage(const fs::path& path) {
            ext == ".webp" || ext == ".bmp";
 }
 
+bool hasSupportedSignature(const fs::path& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    uint8_t head[kSignatureBytes];
+    const ssize_t got = ::read(fd, head, sizeof(head));
+    ::close(fd);
+    return got > 0 && detectFormat(head, static_cast<size_t>(got)) != Format::Unknown;
+}
+
 std::shared_ptr<Image> decodeImage(const fs::path& path, int max_dim, std::string& error) {
     installSigbusHandler();
     MappedFile file;
@@ -536,25 +559,29 @@ std::shared_ptr<Image> decodeImageData(const std::vector<uint8_t>& data, int max
 namespace {
 
 std::shared_ptr<Image> decodeView(const ByteView& data, int max_dim, std::string& error) {
-    // 拡張子が実体と違うファイルも多いので、形式はマジックナンバーで判定する
     const uint8_t* d = data.data();
     const size_t n = data.size();
     std::shared_ptr<Image> img;
     int orientation = 1;
-    if (n >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF) {
-        img = decodeJpeg(data, max_dim, error);
-        orientation = jpegOrientation(d, n);
-    } else if (n >= 8 && std::memcmp(d, "\x89PNG\r\n\x1a\n", 8) == 0) {
-        img = decodePng(data, error);
-        orientation = pngOrientation(d, n);
-    } else if (n >= 12 && std::memcmp(d, "RIFF", 4) == 0 && std::memcmp(d + 8, "WEBP", 4) == 0) {
-        img = decodeWebp(data, error);
-        orientation = webpOrientation(d, n);
-    } else if (n >= 2 && d[0] == 'B' && d[1] == 'M') {
-        img = decodeBmp(data, error);
-    } else {
-        error = "未対応の形式です";
-        return nullptr;
+    switch (detectFormat(d, n)) {
+        case Format::Jpeg:
+            img = decodeJpeg(data, max_dim, error);
+            orientation = jpegOrientation(d, n);
+            break;
+        case Format::Png:
+            img = decodePng(data, error);
+            orientation = pngOrientation(d, n);
+            break;
+        case Format::Webp:
+            img = decodeWebp(data, error);
+            orientation = webpOrientation(d, n);
+            break;
+        case Format::Bmp:
+            img = decodeBmp(data, error);
+            break;
+        case Format::Unknown:
+            error = "未対応の形式です";
+            return nullptr;
     }
     if (!img) return nullptr;
     // 縮小を先にすると回転で動かす画素数が減る

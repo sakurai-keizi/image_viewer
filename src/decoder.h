@@ -18,6 +18,10 @@ struct Image {
 // 拡張子から対応形式かどうかを判定する
 bool isSupportedImage(const std::filesystem::path& path);
 
+// ファイル先頭のマジックナンバーで、対応形式（JPEG / PNG / WebP / BMP）かどうかを判定する。
+// 拡張子が無い・違うファイル用。先頭 12 バイトだけを読む
+bool hasSupportedSignature(const std::filesystem::path& path);
+
 // 画像ファイルを RGBA8 にデコードする。
 // 縦横どちらかが max_dim を超える場合は、GPU テクスチャに載る大きさまで縮小する。
 // 失敗時は nullptr を返し、error に理由を入れる。

@@ -1,6 +1,7 @@
 #include <SDL.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -99,7 +100,8 @@ public:
     // フォルダの列挙と 1 枚目のデコードを始められるようにするため
     Viewer(SDL_Window* window, int max_dim)
         : window_(window),
-          ready_event_(SDL_RegisterEvents(1)),
+          ready_event_(SDL_RegisterEvents(2)),
+          sniff_event_(ready_event_ + 1),
           cache_(decideCacheBudget(),
                  std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 2, 2, 4),
                  max_dim, [ev = ready_event_](int index) {
@@ -109,7 +111,10 @@ public:
                      SDL_PushEvent(&e);
                  }) {}
 
-    ~Viewer() { clearTextures(); }
+    ~Viewer() {
+        stopSniffer();
+        clearTextures();
+    }
 
     void attachRenderer(SDL_Renderer* renderer, int max_dim) {
         renderer_ = renderer;
@@ -143,23 +148,40 @@ public:
             dir = path.parent_path();
             wanted = path;
         }
-        std::vector<fs::path> files = listImagesInDirectory(dir);
+        DirectoryListing listing = scanDirectory(dir);
+        std::vector<fs::path>& files = listing.images;
+        auto findWanted = [&] {
+            return std::find_if(files.begin(), files.end(),
+                                [&](const fs::path& p) { return p.filename() == wanted.filename(); });
+        };
+        if (!wanted.empty() && findWanted() == files.end()) {
+            // 拡張子で分からなくても、開くよう指定されたファイルは中身で判定する（1 件なので一瞬で済む）
+            if (!hasSupportedSignature(wanted)) {
+                SDL_SetWindowTitle(window_, ("未対応のファイル: " + wanted.filename().string()).c_str());
+                return;
+            }
+            auto& unknown = listing.unknown;
+            unknown.erase(std::remove_if(unknown.begin(), unknown.end(),
+                                         [&](const fs::path& p) { return p.filename() == wanted.filename(); }),
+                          unknown.end());
+            files.push_back(dir / wanted.filename());
+            sortNatural(files);
+        }
+        if (files.empty()) {
+            // 表示するものが無いので、待たずにこの場で中身を判定する
+            for (const fs::path& p : listing.unknown) {
+                if (hasSupportedSignature(p)) files.push_back(p);
+            }
+            listing.unknown.clear();
+            sortNatural(files);
+        }
         if (files.empty()) {
             SDL_SetWindowTitle(window_, ("画像がありません: " + dir.string()).c_str());
             return;
         }
-        int index = 0;
-        if (!wanted.empty()) {
-            auto it = std::find_if(files.begin(), files.end(), [&](const fs::path& p) {
-                return p.filename() == wanted.filename();
-            });
-            if (it == files.end()) {
-                SDL_SetWindowTitle(window_, ("未対応のファイル: " + wanted.filename().string()).c_str());
-                return;
-            }
-            index = static_cast<int>(it - files.begin());
-        }
+        const int index = wanted.empty() ? 0 : static_cast<int>(findWanted() - files.begin());
 
+        stopSniffer();
         clearTextures();
         files_ = files;
         current_ = index;
@@ -169,6 +191,7 @@ public:
         window_fit_pending_ = actual_size && !(SDL_GetWindowFlags(window_) &
                                                (SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_MAXIMIZED));
         cache_.setFiles(std::move(files), index);
+        startSniffer(std::move(listing.unknown));
         updateTitle();
         dirty_ = true;
     }
@@ -243,8 +266,12 @@ public:
                 }
                 break;
             default:
-                if (e.type == ready_event_) {
-                    if (e.user.code == current_) {
+                if (e.type == sniff_event_) {
+                    std::unique_ptr<std::vector<fs::path>> found(static_cast<std::vector<fs::path>*>(e.user.data1));
+                    if (static_cast<unsigned>(e.user.code) == sniff_generation_) addFiles(std::move(*found));
+                } else if (e.type == ready_event_) {
+                    // 番号はファイル追加で付け替わることがあるので、表示中の画像が未表示なら番号違いでも描き直す
+                    if (e.user.code == current_ || !textures_.count(current_)) {
                         updateTitle();
                         dirty_ = true;
                     }
@@ -575,6 +602,57 @@ private:
         }
     }
 
+    // 拡張子で判断できないファイルの中身を裏で判定する。キャッシュに無いと 1 件 0.1ms 以上かかり、
+    // 数千件あると起動が目に見えて遅れるため、先に拡張子で分かった画像だけで表示を始める
+    void startSniffer(std::vector<fs::path> candidates) {
+        if (candidates.empty()) return;
+        sniff_stop_ = false;
+        const unsigned generation = ++sniff_generation_;
+        sniffer_ = std::thread([this, generation, candidates = std::move(candidates)] {
+            auto found = std::make_unique<std::vector<fs::path>>();
+            for (const fs::path& p : candidates) {
+                if (sniff_stop_) return;
+                if (hasSupportedSignature(p)) found->push_back(p);
+            }
+            if (found->empty()) return;
+            SDL_Event e{};
+            e.type = sniff_event_;
+            e.user.code = static_cast<Sint32>(generation);
+            e.user.data1 = found.get();
+            if (SDL_PushEvent(&e) == 1) found.release();
+        });
+    }
+
+    void stopSniffer() {
+        ++sniff_generation_;
+        sniff_stop_ = true;
+        if (sniffer_.joinable()) sniffer_.join();
+    }
+
+    // 中身で画像と分かったファイルを一覧に加える。表示中の画像・先読み・テクスチャは番号を付け替えて引き継ぐ
+    void addFiles(std::vector<fs::path> found) {
+        if (files_.empty() || found.empty()) return;
+        std::vector<fs::path> merged = files_;
+        merged.insert(merged.end(), found.begin(), found.end());
+        sortNatural(merged);
+        std::unordered_map<std::string, int> new_index;
+        for (int i = 0; i < static_cast<int>(merged.size()); ++i) new_index.emplace(merged[i].string(), i);
+        std::vector<int> old_to_new(files_.size());
+        for (size_t i = 0; i < files_.size(); ++i) old_to_new[i] = new_index.at(files_[i].string());
+
+        std::unordered_map<int, Texture> moved;
+        for (auto& [i, t] : textures_) moved.emplace(old_to_new[i], t);
+        textures_ = std::move(moved);
+        current_ = old_to_new[current_];
+        if (shown_ >= 0) shown_ = old_to_new[shown_];
+        files_ = merged;
+        cache_.remapFiles(std::move(merged), old_to_new, current_);
+        // 前後の画像が変わったかもしれないので、GPU に置く画像を選び直す
+        pruneTextures();
+        updateTitle();
+        dirty_ = true;
+    }
+
     void clearTextures() {
         for (auto& [i, t] : textures_) SDL_DestroyTexture(t.texture);
         textures_.clear();
@@ -600,6 +678,7 @@ private:
     SDL_Window* window_;
     SDL_Renderer* renderer_ = nullptr;
     const Uint32 ready_event_;
+    const Uint32 sniff_event_;
     ImageCache cache_;
     ScaleOverlay overlay_{nullptr};
 
@@ -633,6 +712,12 @@ private:
 
     bool running_ = true;
     bool dirty_ = true;
+
+    // 拡張子で判断できないファイルの判定スレッド。sniff_generation_ はフォルダを開き直すたびに進め、
+    // 古いフォルダの判定結果を捨てるのに使う
+    std::thread sniffer_;
+    std::atomic<bool> sniff_stop_{false};
+    unsigned sniff_generation_ = 0;
 };
 
 }  // namespace

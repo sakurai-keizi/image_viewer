@@ -38,6 +38,20 @@ void ImageCache::setFiles(std::vector<std::filesystem::path> files, int current)
     cv_.notify_all();
 }
 
+void ImageCache::remapFiles(std::vector<std::filesystem::path> files,
+                            const std::vector<int>& old_to_new, int current) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::unordered_map<int, Slot> moved;
+        for (auto& [i, slot] : slots_) moved.emplace(old_to_new[i], std::move(slot));
+        slots_ = std::move(moved);
+        files_ = std::move(files);
+        current_ = current;
+        rebuildOrder();
+    }
+    cv_.notify_all();
+}
+
 void ImageCache::setCurrent(int current, int direction) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -169,6 +183,13 @@ void ImageCache::workerLoop() {
 
         // デコード中にフォルダが切り替わっていたら結果は捨てる
         if (generation != generation_) continue;
+
+        // デコード中にファイルが追加されて番号がずれていたら、付け替え後の番号を探す
+        if (files_[index] != path) {
+            auto it = std::find(files_.begin(), files_.end(), path);
+            if (it == files_.end()) continue;
+            index = static_cast<int>(it - files_.begin());
+        }
 
         // デコード中にテクスチャ上限が下がった場合は、上限を超えた結果を捨てて読み直させる
         if (image && (image->width > max_dim_ || image->height > max_dim_)) {

@@ -27,6 +27,11 @@ public:
     // フォルダを切り替える。保持中の画像はすべて破棄する
     void setFiles(std::vector<std::filesystem::path> files, int current);
 
+    // 同じフォルダのままファイルを追加する。old_to_new[i] は旧番号 i の新しい番号。
+    // 保持中・デコード中の画像は捨てずに新しい番号へ付け替える
+    void remapFiles(std::vector<std::filesystem::path> files, const std::vector<int>& old_to_new,
+                    int current);
+
     // 表示位置を変える。direction (+1/-1) の側を多めに先読みする
     void setCurrent(int current, int direction);
 
