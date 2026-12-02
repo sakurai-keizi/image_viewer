@@ -56,6 +56,24 @@ std::shared_ptr<Image> ImageCache::get(int index, std::string* error) const {
     return it->second.image;
 }
 
+void ImageCache::setMaxDim(int max_dim) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (max_dim >= max_dim_) return;
+        max_dim_ = max_dim;
+        for (auto it = slots_.begin(); it != slots_.end();) {
+            const auto& img = it->second.image;
+            if (it->second.state == State::Ready && (img->width > max_dim || img->height > max_dim)) {
+                used_ -= img->bytes();
+                it = slots_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    cv_.notify_all();
+}
+
 size_t ImageCache::usedBytes() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return used_;
@@ -86,11 +104,21 @@ int ImageCache::rankOf(int index) const {
 }
 
 bool ImageCache::pickTask(int& index) const {
+    if (order_.empty()) return false;
+    // 表示する画像（順位 0）のデコード中は、同時に走らせる先読みを 1 枚までに抑える。
+    // 4 枚同時だとメモリ帯域の取り合いで 1 枚あたりの時間が 1.6 倍ほどに延び、表示が遅れるため
+    constexpr int kMaxConcurrentWhileCurrentLoading = 2;
+    auto cur = slots_.find(order_[0]);
+    const bool current_loading = cur == slots_.end() || cur->second.state == State::Loading;
+    int loading = 0;
+    for (const auto& [i, slot] : slots_) {
+        if (slot.state == State::Loading) ++loading;
+    }
     for (int r = 0; r < rank_limit_; ++r) {
-        if (slots_.find(order_[r]) == slots_.end()) {
-            index = order_[r];
-            return true;
-        }
+        if (slots_.find(order_[r]) != slots_.end()) continue;
+        if (r > 0 && current_loading && loading >= kMaxConcurrentWhileCurrentLoading) return false;
+        index = order_[r];
+        return true;
     }
     return false;
 }
@@ -129,14 +157,24 @@ void ImageCache::workerLoop() {
         slots_[index].state = State::Loading;
         const std::filesystem::path path = files_[index];
         const unsigned generation = generation_;
+        const int max_dim = max_dim_;
 
         lock.unlock();
         std::string error;
-        std::shared_ptr<Image> image = decodeImage(path, max_dim_, error);
+        std::shared_ptr<Image> image = decodeImage(path, max_dim, error);
         lock.lock();
+
+        // 表示する画像のデコードが終わると先読みの制限が外れるので、待機中のワーカーを起こす
+        cv_.notify_all();
 
         // デコード中にフォルダが切り替わっていたら結果は捨てる
         if (generation != generation_) continue;
+
+        // デコード中にテクスチャ上限が下がった場合は、上限を超えた結果を捨てて読み直させる
+        if (image && (image->width > max_dim_ || image->height > max_dim_)) {
+            slots_.erase(index);
+            continue;
+        }
 
         if (!image) {
             Slot& slot = slots_[index];

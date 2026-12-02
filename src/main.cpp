@@ -95,9 +95,10 @@ struct Texture {
 
 class Viewer {
 public:
-    Viewer(SDL_Window* window, SDL_Renderer* renderer, int max_dim)
+    // レンダラは後から attachRenderer で渡す。OpenGL の初期化（数百 ms）を待たずに
+    // フォルダの列挙と 1 枚目のデコードを始められるようにするため
+    Viewer(SDL_Window* window, int max_dim)
         : window_(window),
-          renderer_(renderer),
           ready_event_(SDL_RegisterEvents(1)),
           cache_(decideCacheBudget(),
                  std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 2, 2, 4),
@@ -106,10 +107,18 @@ public:
                      e.type = ev;
                      e.user.code = index;
                      SDL_PushEvent(&e);
-                 }),
-          overlay_(renderer) {}
+                 }) {}
 
     ~Viewer() { clearTextures(); }
+
+    void attachRenderer(SDL_Renderer* renderer, int max_dim) {
+        renderer_ = renderer;
+        overlay_.setRenderer(renderer);
+        cache_.setMaxDim(max_dim);
+        // 表示待ちの打ち切りは、描画できるようになった時点から数える
+        show_deadline_ms_ = SDL_GetTicks64() + kShowTimeoutMs;
+        dirty_ = true;
+    }
 
     // 起動時に渡された画像を開く。ファイルをダブルクリックして開いたとき視線を動かさずに済むよう、
     // ウィンドウは画像の等倍の大きさにしてマウスカーソル（anchor）を中心に置き、それまで表示しない
@@ -117,7 +126,6 @@ public:
         anchor_ = anchor;
         has_anchor_ = true;
         show_pending_ = true;
-        show_deadline_ms_ = SDL_GetTicks64() + kShowTimeoutMs;
         open(target, true);
     }
 
@@ -246,7 +254,7 @@ public:
     }
 
     void renderIfDirty() {
-        if (!dirty_) return;
+        if (!dirty_ || !renderer_) return;
         dirty_ = false;
 
         SDL_SetRenderDrawColor(renderer_, 24, 24, 24, 255);
@@ -291,7 +299,9 @@ public:
 
     // 隣の画像を空き時間に GPU へ転送しておき、切り替え時の転送待ちをなくす
     bool uploadOneNeighbor() {
-        if (files_.empty()) return false;
+        if (files_.empty() || !renderer_) return false;
+        // 表示する画像の転送を先に済ませる（隣の転送が割り込むと表示がその分遅れる）
+        if (!textures_.count(current_)) return false;
         const int n = static_cast<int>(files_.size());
         for (int d : {direction_, -direction_}) {
             const int i = ((current_ + d) % n + n) % n;
@@ -363,14 +373,23 @@ private:
         // 表示前のウィンドウでは枠の大きさが分からず 0 になる。その場合は表示後に合わせ直す
         // （枠を 0 として計算すると、大きな画像でタイトルバーが画面外に出てしまうため）
         SDL_GetWindowBordersSize(window_, &top, &left, &bottom, &right);
-        refit_after_show_ = (top | left | bottom | right) == 0 && !(SDL_GetWindowFlags(window_) & SDL_WINDOW_SHOWN);
+        const bool first_show = !(SDL_GetWindowFlags(window_) & SDL_WINDOW_SHOWN);
+        refit_after_show_ = (top | left | bottom | right) == 0 && first_show;
 
         const float ratio = pixelRatio();
         const float iw = t.width / ratio;
         const float ih = t.height / ratio;
         const float aw = static_cast<float>(usable.w - left - right);
         const float ah = static_cast<float>(usable.h - top - bottom);
-        const float s = std::min({1.0f, aw / iw, ah / ih});
+        float s = std::min({1.0f, aw / iw, ah / ih});
+        // GNOME（mutter）は、初めて表示するウィンドウの面積が作業領域の 80% を超えると自動で最大化する。
+        // 最初はそれより小さく出し、表示後に本来の大きさへ合わせ直す
+        constexpr float kMaxFirstShowArea = 0.75f;
+        const float area_limit = kMaxFirstShowArea * usable.w * usable.h;
+        if (first_show && iw * s * ih * s > area_limit) {
+            s = std::sqrt(area_limit / (iw * ih));
+            refit_after_show_ = true;
+        }
         const int tw = std::max(1, static_cast<int>(iw * s));
         const int th = std::max(1, static_cast<int>(ih * s));
 
@@ -566,10 +585,10 @@ private:
     }
 
     SDL_Window* window_;
-    SDL_Renderer* renderer_;
+    SDL_Renderer* renderer_ = nullptr;
     const Uint32 ready_event_;
     ImageCache cache_;
-    ScaleOverlay overlay_;
+    ScaleOverlay overlay_{nullptr};
 
     std::vector<fs::path> files_;
     int current_ = -1;
@@ -629,10 +648,18 @@ int main(int argc, char** argv) {
         return 1;
     }
     setWindowIcon(window);
+
+    // 描画の準備（OpenGL の初期化）より先に画像を開き、フォルダの列挙とデコードを裏で進める。
+    // テクスチャ上限はレンダラができるまで分からないので、ひとまず一般的な上限で読む
+    constexpr int kAssumedMaxTexture = 16384;
+    auto viewer = std::make_unique<Viewer>(window, kAssumedMaxTexture);
+    if (argc > 1) viewer->openAtLaunch(fs::u8path(argv[1]), cursor);
+
     SDL_Renderer* renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
     if (!renderer) renderer = SDL_CreateRenderer(window, -1, 0);
     if (!renderer) {
         std::fprintf(stderr, "レンダラ作成失敗: %s\n", SDL_GetError());
+        viewer.reset();
         SDL_DestroyWindow(window);
         SDL_Quit();
         return 1;
@@ -641,26 +668,26 @@ int main(int argc, char** argv) {
     SDL_RendererInfo info{};
     SDL_GetRendererInfo(renderer, &info);
     int max_dim = std::min(info.max_texture_width, info.max_texture_height);
-    if (max_dim <= 0) max_dim = 16384;
+    if (max_dim <= 0) max_dim = kAssumedMaxTexture;
+    viewer->attachRenderer(renderer, max_dim);
 
     {
-        Viewer viewer(window, renderer, max_dim);
-        if (argc > 1) viewer.openAtLaunch(fs::u8path(argv[1]), cursor);
-
         // イベント駆動：入力かデコード完了が来るまで眠るので、待機中の CPU 使用率はほぼ 0
-        while (viewer.running()) {
+        while (viewer->running()) {
             SDL_Event e;
             // 倍率表示のフェード中だけは約 60fps で描画を進める
-            const bool got = viewer.animating() ? SDL_WaitEventTimeout(&e, 16) : SDL_WaitEvent(&e);
-            if (got) viewer.handle(e);
-            while (SDL_PollEvent(&e)) viewer.handle(e);
-            viewer.renderIfDirty();
-            while (viewer.running() && !SDL_HasEvents(SDL_FIRSTEVENT, SDL_LASTEVENT) &&
-                   viewer.uploadOneNeighbor()) {
+            const bool got = viewer->animating() ? SDL_WaitEventTimeout(&e, 16) : SDL_WaitEvent(&e);
+            if (got) viewer->handle(e);
+            while (SDL_PollEvent(&e)) viewer->handle(e);
+            viewer->renderIfDirty();
+            while (viewer->running() && !SDL_HasEvents(SDL_FIRSTEVENT, SDL_LASTEVENT) &&
+                   viewer->uploadOneNeighbor()) {
             }
         }
     }
 
+    // テクスチャはレンダラより先に破棄する必要がある
+    viewer.reset();
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);
     SDL_Quit();

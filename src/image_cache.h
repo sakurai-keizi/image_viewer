@@ -35,6 +35,9 @@ public:
 
     size_t usedBytes() const;
 
+    // デコード時の縮小上限を下げる。既に上限を超えて読んだ画像は捨てて読み直す
+    void setMaxDim(int max_dim);
+
 private:
     enum class State { Loading, Ready, Failed };
     struct Slot {
@@ -50,7 +53,7 @@ private:
     bool makeRoom(size_t bytes, int rank);
 
     const size_t budget_;
-    const int max_dim_;
+    int max_dim_;
     const std::function<void(int)> on_ready_;
 
     mutable std::mutex mutex_;

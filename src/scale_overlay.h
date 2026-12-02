@@ -17,6 +17,9 @@ public:
     // 表示を開始（表示中なら時間を延長）する
     void trigger();
 
+    // レンダラが後から作られる場合に使う。描画前に必ず設定すること
+    void setRenderer(SDL_Renderer* renderer) { renderer_ = renderer; }
+
     // 表示中でもすぐに消す
     void hide() { shown_ = false; }
 
