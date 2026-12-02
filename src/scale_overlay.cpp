@@ -15,6 +15,33 @@ constexpr uint8_t kDigitSegments[10] = {
     0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F,
 };
 
+// 英字の 5x7 ドット（各行の下位 5 ビット、bit4 が左端）。補間方法の表示に使う文字だけ持つ
+struct LetterGlyph {
+    char ch;
+    uint8_t rows[7];
+};
+constexpr LetterGlyph kLetters[] = {
+    {'A', {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}},
+    {'B', {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E}},
+    {'E', {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F}},
+    {'I', {0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E}},
+    {'L', {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F}},
+    {'N', {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11}},
+    {'R', {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11}},
+    {'S', {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E}},
+    {'T', {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04}},
+};
+
+const LetterGlyph* findLetter(char ch) {
+    for (const LetterGlyph& g : kLetters) {
+        if (g.ch == ch) return &g;
+    }
+    return nullptr;
+}
+
+// 文字の幅（高さ h に対する）。英字はドットを正方形にするため数字より広い
+float glyphWidth(char ch, float h) { return findLetter(ch) ? h * 5.0f / 7.0f : h * 0.55f; }
+
 void fillRect(SDL_Renderer* r, float x, float y, float w, float h) {
     const SDL_FRect rect{x, y, w, h};
     SDL_RenderFillRectF(r, &rect);
@@ -31,6 +58,15 @@ void drawDigit(SDL_Renderer* r, int digit, float x, float y, float w, float h, f
     if (s & 0x10) fillRect(r, x, y + half - t * 0.5f, t, half + t * 0.5f);
     if (s & 0x20) fillRect(r, x, y, t, half + t * 0.5f);
     if (s & 0x40) fillRect(r, x, y + half - t * 0.5f, w, t);
+}
+
+void drawLetter(SDL_Renderer* r, const LetterGlyph& g, float x, float y, float h) {
+    const float cell = h / 7.0f;
+    for (int row = 0; row < 7; ++row) {
+        for (int col = 0; col < 5; ++col) {
+            if (g.rows[row] & (0x10 >> col)) fillRect(r, x + col * cell, y + row * cell, cell, cell);
+        }
+    }
 }
 
 void drawRing(SDL_Renderer* r, float x, float y, float size, float t) {
@@ -72,14 +108,14 @@ bool ScaleOverlay::active() const {
     return shown_ && SDL_GetTicks64() - start_ms_ < kHoldMs + kFadeMs;
 }
 
-void ScaleOverlay::rebuild(int percent, int glyph_h) {
-    const std::string text = std::to_string(percent) + "%";
+void ScaleOverlay::rebuild(const std::string& text, int glyph_h) {
     const float h = static_cast<float>(glyph_h);
-    const float glyph_w = h * 0.55f;
     const float gap = h * 0.22f;
     const float thick = h * 0.12f;
     const float pad = h * 0.4f;
-    const float text_w = glyph_w * text.size() + gap * (text.size() - 1);
+    float text_w = 0.0f;
+    for (char ch : text) text_w += glyphWidth(ch, h);
+    if (!text.empty()) text_w += gap * (text.size() - 1);
 
     const int tw = static_cast<int>(text_w + pad * 2);
     const int th = static_cast<int>(h + pad * 2);
@@ -103,26 +139,29 @@ void ScaleOverlay::rebuild(int percent, int glyph_h) {
     SDL_SetRenderDrawColor(renderer_, 255, 255, 255, 255);
     float x = pad;
     for (char ch : text) {
-        if (ch == '%') {
-            drawPercent(renderer_, x, pad, glyph_w, h, thick);
-        } else {
-            drawDigit(renderer_, ch - '0', x, pad, glyph_w, h, thick);
+        const float w = glyphWidth(ch, h);
+        if (const LetterGlyph* g = findLetter(ch)) {
+            drawLetter(renderer_, *g, x, pad, h);
+        } else if (ch == '%') {
+            drawPercent(renderer_, x, pad, w, h, thick);
+        } else if (ch >= '0' && ch <= '9') {
+            drawDigit(renderer_, ch - '0', x, pad, w, h, thick);
         }
-        x += glyph_w + gap;
+        x += w + gap;
     }
     SDL_SetRenderTarget(renderer_, nullptr);
-    cached_percent_ = percent;
+    cached_text_ = text;
     cached_glyph_h_ = glyph_h;
 }
 
-void ScaleOverlay::draw(int percent, int output_w, int output_h) {
+void ScaleOverlay::draw(const std::string& text, int output_w, int output_h) {
     if (!active()) {
         shown_ = false;
         return;
     }
     // 画面の短辺の 1/8 程度。小さいウィンドウでも読め、大画面でも邪魔になりすぎない大きさ
     const int glyph_h = std::clamp(std::min(output_w, output_h) / 8, 32, 240);
-    if (!texture_ || percent != cached_percent_ || glyph_h != cached_glyph_h_) rebuild(percent, glyph_h);
+    if (!texture_ || text != cached_text_ || glyph_h != cached_glyph_h_) rebuild(text, glyph_h);
     if (!texture_) return;
 
     const uint64_t elapsed = SDL_GetTicks64() - start_ms_;

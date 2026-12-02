@@ -252,7 +252,7 @@ public:
                         // 手動で拡大していても、ウィンドウの大きさが変わったら（フルスクリーンの切り替えを含む）
                         // 画面いっぱいに合わせ直す
                         zoom_ = Zoom::Fit;
-                        overlay_.trigger();
+                        showScaleOverlay();
                     }
                     updateTitle();
                     dirty_ = true;
@@ -305,7 +305,9 @@ public:
             int ow = 0;
             int oh = 0;
             SDL_GetRendererOutputSize(renderer_, &ow, &oh);
-            overlay_.draw(static_cast<int>(std::lround(scale_ * 100)), ow, oh);
+            overlay_.draw(overlay_shows_filter_ ? (nearest_ ? "NEAREST" : "BILINEAR")
+                                                : std::to_string(std::lround(scale_ * 100)) + "%",
+                          ow, oh);
         }
         SDL_RenderPresent(renderer_);
         if (show_pending_) {
@@ -365,10 +367,29 @@ private:
             case SDLK_q:
                 running_ = false;
                 break;
+            case SDLK_n:
+                setNearest(!nearest_);
+                break;
             default:
                 break;
         }
     }
+
+    void showScaleOverlay() {
+        overlay_shows_filter_ = false;
+        overlay_.trigger();
+    }
+
+    // 補間方法を切り替え、GPU に置いている画像すべてに反映する
+    void setNearest(bool nearest) {
+        nearest_ = nearest;
+        for (auto& [i, t] : textures_) SDL_SetTextureScaleMode(t.texture, scaleMode());
+        overlay_shows_filter_ = true;
+        overlay_.trigger();
+        dirty_ = true;
+    }
+
+    SDL_ScaleMode scaleMode() const { return nearest_ ? SDL_ScaleModeNearest : SDL_ScaleModeLinear; }
 
     bool isFullscreen() const {
         return (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
@@ -486,7 +507,7 @@ private:
             if ((detent_wheel_ > 0.0f) != (amount > 0.0f)) detent_wheel_ = 0.0f;
             detent_wheel_ += amount;
             if (std::fabs(detent_wheel_) < 1.0f) {
-                overlay_.trigger();
+                showScaleOverlay();
                 dirty_ = true;
                 return;
             }
@@ -515,7 +536,7 @@ private:
             origin_x_ = std::round(origin_x_);
             origin_y_ = std::round(origin_y_);
         }
-        overlay_.trigger();
+        showScaleOverlay();
         updateTitle();
         dirty_ = true;
     }
@@ -579,7 +600,7 @@ private:
             return nullptr;
         }
         SDL_UpdateTexture(tex, nullptr, img->pixels.data(), img->width * 4);
-        SDL_SetTextureScaleMode(tex, SDL_ScaleModeLinear);
+        SDL_SetTextureScaleMode(tex, scaleMode());
         SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
         Texture& t = textures_[index];
         t = Texture{tex, img->width, img->height};
@@ -681,6 +702,10 @@ private:
     const Uint32 sniff_event_;
     ImageCache cache_;
     ScaleOverlay overlay_{nullptr};
+    // 中央の表示が補間方法の切り替えを知らせているとき true（false なら倍率）
+    bool overlay_shows_filter_ = false;
+    // 拡大縮小の補間。画素の形をそのまま見られるよう、既定は Nearest Neighbor
+    bool nearest_ = true;
 
     std::vector<fs::path> files_;
     int current_ = -1;
@@ -727,8 +752,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "SDL_Init 失敗: %s\n", SDL_GetError());
         return 1;
     }
-    // 拡大時の補間をバイリニアにする（テクスチャ単位でも指定するが、古いバックエンド向けの保険）
-    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
+    // 補間はテクスチャごとに SDL_SetTextureScaleMode で指定する
 
     constexpr int kInitialW = 1280;
     constexpr int kInitialH = 800;
