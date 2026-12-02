@@ -43,6 +43,8 @@ void setWindowIcon(SDL_Window* window) {
 }
 
 constexpr float kZoomStep = 1.2f;
+// 起動時の画像の読み込みがこれより長引いたら、待たずにウィンドウを表示する
+constexpr uint64_t kShowTimeoutMs = 500;
 constexpr float kMinScale = 0.01f;
 constexpr float kMaxScale = 64.0f;
 
@@ -62,6 +64,27 @@ size_t decideCacheBudget() {
     }
     if (available == 0) return 512 * kMiB;
     return std::clamp(available / 4, 256 * kMiB, 4096 * kMiB);
+}
+
+// w×h の矩形を center を中心に置いたときの左上座標。center のある画面の作業領域から
+// はみ出す場合は収まるようにずらす。center がどの画面にも無ければ false
+bool placeAround(SDL_Point center, int w, int h, SDL_Point& out) {
+    for (int i = 0, n = SDL_GetNumVideoDisplays(); i < n; ++i) {
+        SDL_Rect bounds{};
+        SDL_Rect usable{};
+        if (SDL_GetDisplayBounds(i, &bounds) != 0 || !SDL_PointInRect(&center, &bounds)) continue;
+        if (SDL_GetDisplayUsableBounds(i, &usable) != 0) usable = bounds;
+        out.x = std::clamp(center.x - w / 2, usable.x, std::max(usable.x, usable.x + usable.w - w));
+        out.y = std::clamp(center.y - h / 2, usable.y, std::max(usable.y, usable.y + usable.h - h));
+        return true;
+    }
+    return false;
+}
+
+SDL_Point cursorPosition() {
+    SDL_Point p{};
+    SDL_GetGlobalMouseState(&p.x, &p.y);
+    return p;
 }
 
 struct Texture {
@@ -88,7 +111,18 @@ public:
 
     ~Viewer() { clearTextures(); }
 
-    void open(const fs::path& target) {
+    // 起動時に渡された画像を開く。ファイルをダブルクリックして開いたとき視線を動かさずに済むよう、
+    // ウィンドウは画像の等倍の大きさにしてマウスカーソル（anchor）を中心に置き、それまで表示しない
+    void openAtLaunch(const fs::path& target, SDL_Point anchor) {
+        anchor_ = anchor;
+        has_anchor_ = true;
+        show_pending_ = true;
+        show_deadline_ms_ = SDL_GetTicks64() + kShowTimeoutMs;
+        open(target, true);
+    }
+
+    // actual_size: true なら等倍（はみ出すなら縮小）にし、ウィンドウを画像の大きさに合わせる
+    void open(const fs::path& target, bool actual_size = false) {
         std::error_code ec;
         fs::path path = fs::absolute(target, ec);
         if (ec) path = target;
@@ -123,7 +157,9 @@ public:
         current_ = index;
         shown_ = -1;
         direction_ = 1;
-        zoom_ = Zoom::Fit;
+        zoom_ = actual_size ? Zoom::ActualOrShrink : Zoom::Fit;
+        window_fit_pending_ = actual_size && !(SDL_GetWindowFlags(window_) &
+                                               (SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_MAXIMIZED));
         cache_.setFiles(std::move(files), index);
         updateTitle();
         dirty_ = true;
@@ -190,6 +226,11 @@ public:
                     updateTitle();
                     dirty_ = true;
                 } else if (e.window.event == SDL_WINDOWEVENT_EXPOSED) {
+                    if (refit_after_show_) {
+                        // 表示されて枠の大きさが分かったので、ウィンドウの大きさと位置を合わせ直す
+                        refit_after_show_ = false;
+                        if (const Texture* t = displayed()) fitWindowToImage(*t);
+                    }
                     dirty_ = true;
                 }
                 break;
@@ -232,12 +273,21 @@ public:
             overlay_.draw(static_cast<int>(std::lround(scale_ * 100)), ow, oh);
         }
         SDL_RenderPresent(renderer_);
-        // フェードアウト中は次のフレームも描く
-        if (overlay_.active()) dirty_ = true;
+        if (show_pending_) {
+            std::string error;
+            const bool failed = !files_.empty() && !cache_.get(current_, &error) && !error.empty();
+            // 画像が出せた・開けなかった・読み込みが長引いている、のいずれかで表示する
+            if (drawn || files_.empty() || failed || SDL_GetTicks64() >= show_deadline_ms_) {
+                show_pending_ = false;
+                SDL_ShowWindow(window_);
+            }
+        }
+        // フェードアウト中・表示待ちの間は次のフレームも描く
+        if (animating()) dirty_ = true;
     }
 
-    // アニメーション中は、入力が無くても一定間隔で描画ループを回す必要がある
-    bool animating() const { return overlay_.active(); }
+    // 入力が無くても一定間隔で描画ループを回す必要があるか
+    bool animating() const { return overlay_.active() || show_pending_; }
 
     // 隣の画像を空き時間に GPU へ転送しておき、切り替え時の転送待ちをなくす
     bool uploadOneNeighbor() {
@@ -310,8 +360,10 @@ private:
         int left = 0;
         int bottom = 0;
         int right = 0;
-        // 取得できない環境では 0 のまま（枠の分だけ大きめになるだけ）
+        // 表示前のウィンドウでは枠の大きさが分からず 0 になる。その場合は表示後に合わせ直す
+        // （枠を 0 として計算すると、大きな画像でタイトルバーが画面外に出てしまうため）
         SDL_GetWindowBordersSize(window_, &top, &left, &bottom, &right);
+        refit_after_show_ = (top | left | bottom | right) == 0 && !(SDL_GetWindowFlags(window_) & SDL_WINDOW_SHOWN);
 
         const float ratio = pixelRatio();
         const float iw = t.width / ratio;
@@ -328,6 +380,16 @@ private:
         if (tw == cw && th == ch) return;
         self_resize_pending_ = true;
         SDL_SetWindowSize(window_, tw, th);
+
+        if (has_anchor_) {
+            // 起動時: 枠を含めたウィンドウ全体の中心をカーソルに合わせる
+            has_anchor_ = refit_after_show_;
+            SDL_Point frame{};
+            if (placeAround(anchor_, tw + left + right, th + top + bottom, frame)) {
+                SDL_SetWindowPosition(window_, frame.x + left, frame.y + top);
+                return;
+            }
+        }
 
         // 大きくなったぶん画面外にはみ出さないよう、位置を作業領域内に収める
         int x = 0;
@@ -527,6 +589,13 @@ private:
     float detent_wheel_ = 0.0f;
     // 次に現在の画像を描くとき、ウィンドウを画像の大きさに合わせる
     bool window_fit_pending_ = false;
+    // 起動時にウィンドウの中心を合わせるマウスカーソル位置
+    SDL_Point anchor_{};
+    bool has_anchor_ = false;
+    bool refit_after_show_ = false;
+    // 起動時、ウィンドウを画像の大きさに合わせ終えるまで表示を待つ
+    bool show_pending_ = false;
+    uint64_t show_deadline_ms_ = 0;
     // 自分で要求したリサイズの SIZE_CHANGED を、ユーザーのリサイズと区別するため
     bool self_resize_pending_ = false;
 
@@ -544,10 +613,16 @@ int main(int argc, char** argv) {
     // 拡大時の補間をバイリニアにする（テクスチャ単位でも指定するが、古いバックエンド向けの保険）
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
 
+    constexpr int kInitialW = 1280;
+    constexpr int kInitialH = 800;
+    const SDL_Point cursor = cursorPosition();
+    SDL_Point pos{SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED};
+    placeAround(cursor, kInitialW, kInitialH, pos);
+    // 画像を渡されたときは、ウィンドウを画像の大きさに合わせてから表示する
+    const Uint32 hidden = argc > 1 ? SDL_WINDOW_HIDDEN : 0;
     SDL_Window* window =
-        SDL_CreateWindow("iv - 画像をドロップしてください", SDL_WINDOWPOS_CENTERED,
-                         SDL_WINDOWPOS_CENTERED, 1280, 800,
-                         SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+        SDL_CreateWindow("iv - 画像をドロップしてください", pos.x, pos.y, kInitialW, kInitialH,
+                         SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | hidden);
     if (!window) {
         std::fprintf(stderr, "ウィンドウ作成失敗: %s\n", SDL_GetError());
         SDL_Quit();
@@ -570,7 +645,7 @@ int main(int argc, char** argv) {
 
     {
         Viewer viewer(window, renderer, max_dim);
-        if (argc > 1) viewer.open(fs::u8path(argv[1]));
+        if (argc > 1) viewer.openAtLaunch(fs::u8path(argv[1]), cursor);
 
         // イベント駆動：入力かデコード完了が来るまで眠るので、待機中の CPU 使用率はほぼ 0
         while (viewer.running()) {
