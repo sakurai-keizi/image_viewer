@@ -14,6 +14,7 @@
 #include "decoder.h"
 #include "file_list.h"
 #include "image_cache.h"
+#include "scale_overlay.h"
 
 namespace fs = std::filesystem;
 
@@ -82,7 +83,8 @@ public:
                      e.type = ev;
                      e.user.code = index;
                      SDL_PushEvent(&e);
-                 }) {}
+                 }),
+          overlay_(renderer) {}
 
     ~Viewer() { clearTextures(); }
 
@@ -121,7 +123,7 @@ public:
         current_ = index;
         shown_ = -1;
         direction_ = 1;
-        fit_ = true;
+        zoom_ = Zoom::Fit;
         cache_.setFiles(std::move(files), index);
         updateTitle();
         dirty_ = true;
@@ -132,7 +134,14 @@ public:
         const int n = static_cast<int>(files_.size());
         direction_ = delta >= 0 ? 1 : -1;
         current_ = ((current_ + delta) % n + n) % n;
-        fit_ = true;
+        // 直前の倍率は引き継がない。フルスクリーンでは画面いっぱいに拡大し、
+        // それ以外は等倍（はみ出すなら縮小）にして、画像が読めた時点でウィンドウを画像の大きさに合わせる
+        zoom_ = isFullscreen() ? Zoom::Fit : Zoom::ActualOrShrink;
+        window_fit_pending_ = !(SDL_GetWindowFlags(window_) &
+                                (SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_MAXIMIZED));
+        self_resize_pending_ = false;
+        // 直前のホイール操作の倍率表示がフェード中なら、次の画像には持ち越さない
+        overlay_.hide();
         cache_.setCurrent(current_, direction_);
         pruneTextures();
         updateTitle();
@@ -168,11 +177,17 @@ public:
                 break;
             case SDL_WINDOWEVENT:
                 if (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
-                    // 手動で拡大していても、ウィンドウの大きさが変わったら全体が収まるよう合わせ直す
-                    if (!fit_) {
-                        fit_ = true;
-                        updateTitle();
+                    if (self_resize_pending_) {
+                        // 左右キーで画像に合わせて自分でリサイズした結果なので、表示モードはそのまま。
+                        // 画像を送るたびに倍率が出ると邪魔なので、倍率表示も出さない
+                        self_resize_pending_ = false;
+                    } else {
+                        // 手動で拡大していても、ウィンドウの大きさが変わったら（フルスクリーンの切り替えを含む）
+                        // 画面いっぱいに合わせ直す
+                        zoom_ = Zoom::Fit;
+                        overlay_.trigger();
                     }
+                    updateTitle();
                     dirty_ = true;
                 } else if (e.window.event == SDL_WINDOWEVENT_EXPOSED) {
                     dirty_ = true;
@@ -196,15 +211,33 @@ public:
         SDL_SetRenderDrawColor(renderer_, 24, 24, 24, 255);
         SDL_RenderClear(renderer_);
 
+        bool drawn = false;
         if (const Texture* t = ensureTexture(current_)) {
+            if (window_fit_pending_) {
+                window_fit_pending_ = false;
+                fitWindowToImage(*t);
+            }
             shown_ = current_;
             draw(*t);
+            drawn = true;
         } else if (auto it = textures_.find(shown_); it != textures_.end()) {
             // 次の画像のデコード待ちの間は、黒画面にせず直前の画像を出しておく
             draw(it->second);
+            drawn = true;
+        }
+        if (drawn) {
+            int ow = 0;
+            int oh = 0;
+            SDL_GetRendererOutputSize(renderer_, &ow, &oh);
+            overlay_.draw(static_cast<int>(std::lround(scale_ * 100)), ow, oh);
         }
         SDL_RenderPresent(renderer_);
+        // フェードアウト中は次のフレームも描く
+        if (overlay_.active()) dirty_ = true;
     }
+
+    // アニメーション中は、入力が無くても一定間隔で描画ループを回す必要がある
+    bool animating() const { return overlay_.active(); }
 
     // 隣の画像を空き時間に GPU へ転送しておき、切り替え時の転送待ちをなくす
     bool uploadOneNeighbor() {
@@ -231,7 +264,7 @@ private:
                 break;
             case SDLK_0:
             case SDLK_KP_0:
-                fit_ = true;
+                zoom_ = Zoom::Fit;
                 updateTitle();
                 dirty_ = true;
                 break;
@@ -252,13 +285,57 @@ private:
     }
 
     // 解像度を切り替えない FULLSCREEN_DESKTOP にして、切り替えを一瞬で済ませる
-    void setFullscreen(bool on) {
-        if (on == isFullscreen()) return;
+    // 切り替えに成功したら true
+    bool setFullscreen(bool on) {
+        if (on == isFullscreen()) return false;
         if (SDL_SetWindowFullscreen(window_, on ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0) != 0) {
             std::fprintf(stderr, "フルスクリーン切り替え失敗: %s\n", SDL_GetError());
+            return false;
         }
         // 倍率の合わせ直しは、大きさの変化を受けた SDL_WINDOWEVENT_SIZE_CHANGED 側で行う
+        self_resize_pending_ = false;
         dirty_ = true;
+        return true;
+    }
+
+    // ウィンドウを画像の等倍の大きさにする。画面の作業領域に入りきらない場合は、
+    // 縦横比を保って入る最大の大きさにする（画像はその中に縮小表示される）
+    void fitWindowToImage(const Texture& t) {
+        SDL_Rect usable{};
+        if (SDL_GetDisplayUsableBounds(SDL_GetWindowDisplayIndex(window_), &usable) != 0) {
+            std::fprintf(stderr, "画面の作業領域の取得失敗: %s\n", SDL_GetError());
+            return;
+        }
+        int top = 0;
+        int left = 0;
+        int bottom = 0;
+        int right = 0;
+        // 取得できない環境では 0 のまま（枠の分だけ大きめになるだけ）
+        SDL_GetWindowBordersSize(window_, &top, &left, &bottom, &right);
+
+        const float ratio = pixelRatio();
+        const float iw = t.width / ratio;
+        const float ih = t.height / ratio;
+        const float aw = static_cast<float>(usable.w - left - right);
+        const float ah = static_cast<float>(usable.h - top - bottom);
+        const float s = std::min({1.0f, aw / iw, ah / ih});
+        const int tw = std::max(1, static_cast<int>(iw * s));
+        const int th = std::max(1, static_cast<int>(ih * s));
+
+        int cw = 0;
+        int ch = 0;
+        SDL_GetWindowSize(window_, &cw, &ch);
+        if (tw == cw && th == ch) return;
+        self_resize_pending_ = true;
+        SDL_SetWindowSize(window_, tw, th);
+
+        // 大きくなったぶん画面外にはみ出さないよう、位置を作業領域内に収める
+        int x = 0;
+        int y = 0;
+        SDL_GetWindowPosition(window_, &x, &y);
+        const int nx = std::clamp(x, usable.x + left, std::max(usable.x + left, usable.x + usable.w - right - tw));
+        const int ny = std::clamp(y, usable.y + top, std::max(usable.y + top, usable.y + usable.h - bottom - th));
+        if (nx != x || ny != y) SDL_SetWindowPosition(window_, nx, ny);
     }
 
     const Texture* displayed() const {
@@ -277,31 +354,57 @@ private:
         return ww > 0 ? static_cast<float>(ow) / ww : 1.0f;
     }
 
-    // 自動フィット中なら現在のフィット値を固定し、以降は手動の拡大・移動に切り替える
-    void leaveFit(const Texture& t) {
-        if (!fit_) return;
+    // 自動配置中なら現在の倍率と位置を固定し、以降は手動の拡大・移動に切り替える
+    void leaveAuto(const Texture& t) {
+        if (zoom_ == Zoom::Manual) return;
         int ow = 0;
         int oh = 0;
         SDL_GetRendererOutputSize(renderer_, &ow, &oh);
-        computeFit(t, ow, oh);
-        fit_ = false;
+        layout(t, ow, oh);
+        zoom_ = Zoom::Manual;
     }
 
     void onWheel(float amount) {
         const Texture* t = displayed();
         if (!t || amount == 0.0f) return;
-        leaveFit(*t);
+        leaveAuto(*t);
+
+        // 100% で一度止める（引っかかり）。止まっている間はホイール量をため、
+        // 同じ向きに 1 ノッチ分たまったら抜ける。タッチパッドの細かいスクロールでも素通りしないように
+        if (std::fabs(scale_ - 1.0f) < 1e-4f) {
+            if ((detent_wheel_ > 0.0f) != (amount > 0.0f)) detent_wheel_ = 0.0f;
+            detent_wheel_ += amount;
+            if (std::fabs(detent_wheel_) < 1.0f) {
+                overlay_.trigger();
+                dirty_ = true;
+                return;
+            }
+            amount = detent_wheel_;
+        }
+        detent_wheel_ = 0.0f;
+
         int mx = 0;
         int my = 0;
         SDL_GetMouseState(&mx, &my);
         const float ratio = pixelRatio();
         const float px = mx * ratio;
         const float py = my * ratio;
-        const float next = std::clamp(scale_ * std::pow(kZoomStep, amount), kMinScale, kMaxScale);
+        float next = std::clamp(scale_ * std::pow(kZoomStep, amount), kMinScale, kMaxScale);
+        // 100% をまたぐ場合と、誤差で 100% ちょうどにならない場合（1/1.2×1.2 など）は 100% に止める
+        if ((scale_ < 1.0f && next > 1.0f) || (scale_ > 1.0f && next < 1.0f) ||
+            std::fabs(next - 1.0f) < 1e-3f) {
+            next = 1.0f;
+        }
         // カーソル下の画素が動かないように原点をずらす
         origin_x_ = px - (px - origin_x_) * (next / scale_);
         origin_y_ = py - (py - origin_y_) * (next / scale_);
         scale_ = next;
+        if (scale_ == 1.0f) {
+            // 等倍では原点を整数にそろえ、補間で画素がにじまないようにする
+            origin_x_ = std::round(origin_x_);
+            origin_y_ = std::round(origin_y_);
+        }
+        overlay_.trigger();
         updateTitle();
         dirty_ = true;
     }
@@ -309,7 +412,7 @@ private:
     void onDrag(int dx, int dy) {
         const Texture* t = displayed();
         if (!t) return;
-        leaveFit(*t);
+        leaveAuto(*t);
         const float ratio = pixelRatio();
         origin_x_ += dx * ratio;
         origin_y_ += dy * ratio;
@@ -322,11 +425,23 @@ private:
         origin_y_ = (oh - t.height * scale_) * 0.5f;
     }
 
+    // 自動モードの倍率と位置を、現在の描画領域の大きさから決める
+    void layout(const Texture& t, int ow, int oh) {
+        if (zoom_ == Zoom::Fit || (zoom_ == Zoom::ActualOrShrink && (t.width > ow || t.height > oh))) {
+            computeFit(t, ow, oh);
+        } else if (zoom_ == Zoom::ActualOrShrink) {
+            // 原点を整数にそろえ、等倍時に補間で画素がにじまないようにする
+            scale_ = 1.0f;
+            origin_x_ = std::floor((ow - t.width) * 0.5f);
+            origin_y_ = std::floor((oh - t.height) * 0.5f);
+        }
+    }
+
     void draw(const Texture& t) {
         int ow = 0;
         int oh = 0;
         SDL_GetRendererOutputSize(renderer_, &ow, &oh);
-        if (fit_) computeFit(t, ow, oh);
+        layout(t, ow, oh);
         const SDL_FRect dst{origin_x_, origin_y_, t.width * scale_, t.height * scale_};
         SDL_RenderCopyF(renderer_, t.texture, nullptr, &dst);
     }
@@ -379,7 +494,7 @@ private:
         std::shared_ptr<Image> img = cache_.get(current_, &error);
         if (img) {
             title += "  " + std::to_string(img->width) + "x" + std::to_string(img->height);
-            if (!fit_) title += "  " + std::to_string(static_cast<int>(std::lround(scale_ * 100))) + "%";
+            if (zoom_ == Zoom::Manual) title += "  " + std::to_string(static_cast<int>(std::lround(scale_ * 100))) + "%";
         } else if (!error.empty()) {
             title += "  (" + error + ")";
         } else if (!textures_.count(current_)) {
@@ -392,6 +507,7 @@ private:
     SDL_Renderer* renderer_;
     const Uint32 ready_event_;
     ImageCache cache_;
+    ScaleOverlay overlay_;
 
     std::vector<fs::path> files_;
     int current_ = -1;
@@ -400,11 +516,19 @@ private:
 
     std::unordered_map<int, Texture> textures_;
 
-    bool fit_ = true;
+    // Fit: ウィンドウいっぱい（拡大もする） / ActualOrShrink: 等倍、はみ出すなら縮小 / Manual: ホイール・ドラッグ後
+    enum class Zoom { Fit, ActualOrShrink, Manual };
+    Zoom zoom_ = Zoom::Fit;
     float scale_ = 1.0f;
     float origin_x_ = 0.0f;
     float origin_y_ = 0.0f;
     bool dragging_ = false;
+    // 100% で止まっている間にたまったホイール量
+    float detent_wheel_ = 0.0f;
+    // 次に現在の画像を描くとき、ウィンドウを画像の大きさに合わせる
+    bool window_fit_pending_ = false;
+    // 自分で要求したリサイズの SIZE_CHANGED を、ユーザーのリサイズと区別するため
+    bool self_resize_pending_ = false;
 
     bool running_ = true;
     bool dirty_ = true;
@@ -451,7 +575,9 @@ int main(int argc, char** argv) {
         // イベント駆動：入力かデコード完了が来るまで眠るので、待機中の CPU 使用率はほぼ 0
         while (viewer.running()) {
             SDL_Event e;
-            if (SDL_WaitEvent(&e)) viewer.handle(e);
+            // 倍率表示のフェード中だけは約 60fps で描画を進める
+            const bool got = viewer.animating() ? SDL_WaitEventTimeout(&e, 16) : SDL_WaitEvent(&e);
+            if (got) viewer.handle(e);
             while (SDL_PollEvent(&e)) viewer.handle(e);
             viewer.renderIfDirty();
             while (viewer.running() && !SDL_HasEvents(SDL_FIRSTEVENT, SDL_LASTEVENT) &&

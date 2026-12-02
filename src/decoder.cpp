@@ -174,6 +174,9 @@ std::shared_ptr<Image> decodePng(const std::vector<uint8_t>& data, std::string& 
         return nullptr;
     }
     png.format = PNG_FORMAT_RGBA;
+    // libpng は 16bit でガンマ情報が無いと線形とみなし、中間色が明るくずれる。
+    // ブラウザ等と同じく sRGB とみなす
+    png.flags |= PNG_IMAGE_FLAG_16BIT_sRGB;
     auto img = std::make_shared<Image>();
     img->width = static_cast<int>(png.width);
     img->height = static_cast<int>(png.height);

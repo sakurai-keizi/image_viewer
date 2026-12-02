@@ -30,6 +30,7 @@ add_executable(iv
   src/decoder.cpp
   src/file_list.cpp
   src/image_cache.cpp
+  src/scale_overlay.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/icon_data.cpp
 )
 target_compile_options(iv PRIVATE -Wall -Wextra)
