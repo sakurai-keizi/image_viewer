@@ -11,7 +11,7 @@ C++17 と SDL2 で作った、Linux 向けの高速・軽量な画像ビュー�
 | PNG | 16bit・パレット・グレースケール・透過に対応。ガンマ情報の無い 16bit PNG は sRGB として扱う |
 | WebP | 静止画のみ（アニメーション WebP は未対応） |
 | BMP | SDL のデコーダを使用 |
-| HEIC / HEIF | libheif（libde265）でデコード。iPhone のタイル分割された写真にも対応。10bit は 8bit に落として表示（HDR の明るさの幅は再現しない） |
+| HEIC / HEIF | libheif（libde265）でデコード。iPhone のタイル分割された写真、iOS 18 以降の HDR 情報（トーンマップ）付きの写真にも対応（HDR 情報は使わず通常の明るさで表示）。10bit は 8bit に落として表示（HDR の明るさの幅は再現しない） |
 | AVIF | libheif（libaom）でデコード。透過・10bit に対応（10bit は 8bit に落として表示） |
 
 - 形式は拡張子ではなくファイル先頭のマジックナンバーで判定します。
@@ -150,6 +150,29 @@ StartupWMClass=iv
 
 既定の画像ビューワーにする場合は、`xdg-mime default iv.desktop image/jpeg image/png image/webp image/bmp image/heic image/heif image/avif` を実行します。
 
+### HEIC のサムネイル（任意）
+
+Ubuntu 24.04 の libheif 1.17 は、iOS 18 以降の iPhone で撮った HEIC の一部（深度マップなどの補助画像が HDR 用のトーンマップを参照しているもの）を読めず、ファイルマネージャーにサムネイルが出ません。iv はこの不整合を回避して読めるので、iv をサムネイル作成ツールとしても登録できます。
+
+GNOME はサムネイル作成ツールを `/usr` だけが見える隔離環境で動かすため、iv を `/usr/local/bin` に置きます（サムネイル作成の部分を変えたときは入れ直してください）。
+
+```sh
+sudo install -m 755 build/iv /usr/local/bin/iv
+```
+
+`~/.local/share/thumbnailers/iv.thumbnailer`:
+
+```ini
+[Thumbnailer Entry]
+TryExec=/usr/local/bin/iv
+Exec=/usr/local/bin/iv --thumbnail %s %i %o
+MimeType=image/heif;image/heic;image/avif;
+```
+
+- `iv` を `/usr/local/bin` に置いてから設定ファイルを置き、ファイルマネージャーを再起動（`nautilus -q`）してください。順番が逆だと、ファイルマネージャーは iv を使えないと判断したまま古いツールを使い続けます。
+- 一度失敗したファイルは `~/.cache/thumbnails/fail/` に記録され、作り直されません。対象のファイルの記録を消すと作り直されます。
+- `iv --thumbnail <大きさ> <入力> <出力 PNG>` で、長辺が <大きさ> 以下の PNG を書き出します（デコーダが整数分の 1 で縮小するため、少し小さくなることがあります）。
+
 `assets/iv.png` は 128px なので、それより大きいサイズは拡大になります。大きいサイズを綺麗に出したい場合は、元のアイコン画像から縮小して作ってください。
 
 ## ソース構成
@@ -160,7 +183,8 @@ StartupWMClass=iv
 | `src/decoder.{h,cpp}` | 各形式のデコード、EXIF Orientation の反映、巨大画像の縮小 |
 | `src/file_list.{h,cpp}` | フォルダ内の画像の列挙（拡張子で分かるもの・中身の判定が必要なもの）と自然順ソート |
 | `src/image_cache.{h,cpp}` | ワーカースレッドによる先読みと、メモリ予算に基づく破棄 |
-| `src/scale_overlay.{h,cpp}` | 倍率表示（フォントライブラリを使わず 7 セグメント風の図形で描画） |
+| `src/scale_overlay.{h,cpp}` | 倍率・補間方法の表示（フォントライブラリを使わず図形で描画） |
+| `src/thumbnail.{h,cpp}` | `--thumbnail`: ファイルマネージャー向けのサムネイル作成 |
 | `assets/iv.png` | アプリアイコン（ビルド時に実行ファイルへ埋め込み） |
 
 ## 制限事項

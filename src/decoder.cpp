@@ -18,6 +18,7 @@
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <unordered_map>
 
 // jpeglib.h は stdio.h の後に include する必要がある
 #include <jpeglib.h>
@@ -350,9 +351,104 @@ std::shared_ptr<Image> decodeWebp(const ByteView& data, std::string& error) {
 
 // ---- HEIC / AVIF (libheif) ----
 
-// 回転・反転（irot / imir）は libheif がデコード時に反映する。EXIF の Orientation は
-// HEIF の仕様上これと重複する情報なので、ここでは使わない
-std::shared_ptr<Image> decodeHeif(const ByteView& data, std::string& error) {
+uint32_t be32(const uint8_t* p) {
+    return (uint32_t{p[0]} << 24) | (uint32_t{p[1]} << 16) | (uint32_t{p[2]} << 8) | p[3];
+}
+
+uint16_t be16(const uint8_t* p) { return static_cast<uint16_t>((p[0] << 8) | p[1]); }
+
+// [begin, end) にある ISO BMFF のボックスを順に f(型, 中身の先頭, 中身の終端) に渡す
+template <typename F>
+void forEachBox(const uint8_t* begin, const uint8_t* end, F f) {
+    const uint8_t* p = begin;
+    while (end - p >= 8) {
+        uint64_t size = be32(p);
+        size_t header = 8;
+        if (size == 1) {
+            if (end - p < 16) return;
+            size = (uint64_t{be32(p + 8)} << 32) | be32(p + 12);
+            header = 16;
+        } else if (size == 0) {
+            size = static_cast<uint64_t>(end - p);
+        }
+        if (size < header || size > static_cast<uint64_t>(end - p)) return;
+        f(std::string(reinterpret_cast<const char*>(p + 4), 4), p + header, p + size);
+        p += size;
+    }
+}
+
+// iOS 18 以降の HEIC は、深度マップなどの補助画像（auxl 参照）が HDR 用のトーンマップ（tmap）
+// アイテムも参照している。libheif 1.17 は tmap を画像として扱わないため、
+// 「存在しない画像を参照している」としてファイル全体を読めない。
+// 画像でないアイテムを参照している auxl 参照を、libheif が知らない参照の種類に書き換えて無効にしたコピーを作る
+// （参照先の数は変えられないので、参照先だけを差し替えると重複参照になって別のエラーになる）。
+// 主画像の表示には補助画像を使わないので、見た目は変わらない。書き換えが無ければ空を返す
+std::vector<uint8_t> patchAuxReferences(const ByteView& data) {
+    static const char* const kImageTypes[] = {"hvc1", "av01", "grid", "iden", "iovl", "jpeg", "unci", "mski"};
+    auto isImageType = [](const std::string& t) {
+        for (const char* k : kImageTypes) {
+            if (t == k) return true;
+        }
+        return false;
+    };
+    std::vector<uint8_t> out(data.data(), data.data() + data.size());
+    uint8_t* const begin = out.data();
+    uint8_t* const end = begin + out.size();
+    bool patched = false;
+    forEachBox(begin, end, [&](const std::string& type, const uint8_t* mb, const uint8_t* me) {
+        if (type != "meta" || me - mb < 4) return;
+        std::unordered_map<uint32_t, std::string> item_types;
+        const uint8_t* iref = nullptr;
+        const uint8_t* iref_end = nullptr;
+        forEachBox(mb + 4, me, [&](const std::string& t, const uint8_t* b, const uint8_t* e) {
+            if (t == "iref") {
+                iref = b;
+                iref_end = e;
+            } else if (t == "iinf" && e - b >= 6) {
+                const uint8_t* entries = b + 4 + (b[0] == 0 ? 2 : 4);
+                forEachBox(entries, e, [&](const std::string& t2, const uint8_t* ib, const uint8_t* ie) {
+                    if (t2 != "infe" || ie - ib < 4 || ib[0] < 2) return;
+                    const size_t id_len = ib[0] == 2 ? 2 : 4;
+                    if (static_cast<size_t>(ie - ib) < 4 + id_len + 2 + 4) return;
+                    const uint32_t id = id_len == 2 ? be16(ib + 4) : be32(ib + 4);
+                    item_types[id] = std::string(reinterpret_cast<const char*>(ib + 4 + id_len + 2), 4);
+                });
+            }
+        });
+        if (!iref || iref_end - iref < 4) return;
+        const size_t w = iref[0] == 0 ? 2 : 4;
+        auto readId = [w](const uint8_t* q) { return w == 2 ? uint32_t{be16(q)} : be32(q); };
+        forEachBox(iref + 4, iref_end, [&](const std::string& t, const uint8_t* b, const uint8_t* e) {
+            if (t != "auxl" || static_cast<size_t>(e - b) < w + 2) return;
+            const uint16_t count = be16(b + w);
+            if (static_cast<size_t>(e - b) < w + 2 + count * w) return;
+            const uint8_t* ids = b + w + 2;
+            for (int i = 0; i < count; ++i) {
+                auto it = item_types.find(readId(ids + i * w));
+                if (it != item_types.end() && !isImageType(it->second)) {
+                    // ボックスの型は、8 バイトのヘッダなら中身の 4 バイト前にある（64bit サイズのヘッダは参照では使われない）
+                    if (be32(b - 8) != static_cast<uint32_t>(e - b + 8)) return;
+                    std::memcpy(const_cast<uint8_t*>(b) - 4, "xaux", 4);
+                    patched = true;
+                    break;
+                }
+            }
+        });
+    });
+    if (!patched) out.clear();
+    return out;
+}
+
+// heif_error の message は context が持つ文字列を指すことがあり、context の解放後は読めないので複製して返す
+struct HeifResult {
+    heif_error_code code = heif_error_Ok;
+    heif_suberror_code subcode = heif_suberror_Unspecified;
+    std::string message;
+};
+
+HeifResult toResult(const heif_error& e) { return {e.code, e.subcode, e.message ? e.message : ""}; }
+
+HeifResult decodeHeifInto(const uint8_t* data, size_t size, std::shared_ptr<Image>& out) {
     struct Ctx {
         heif_context* p = heif_context_alloc();
         ~Ctx() { heif_context_free(p); }
@@ -366,23 +462,19 @@ std::shared_ptr<Image> decodeHeif(const ByteView& data, std::string& error) {
         ~Decoded() { heif_image_release(p); }
     } decoded;
 
-    heif_error err = heif_context_read_from_memory_without_copy(ctx.p, data.data(), data.size(), nullptr);
+    heif_error err = heif_context_read_from_memory_without_copy(ctx.p, data, size, nullptr);
     if (err.code == heif_error_Ok) err = heif_context_get_primary_image_handle(ctx.p, &handle.p);
     if (err.code == heif_error_Ok) {
         err = heif_decode_image(handle.p, &decoded.p, heif_colorspace_RGB, heif_chroma_interleaved_RGBA,
                                 nullptr);
     }
-    if (err.code != heif_error_Ok) {
-        error = std::string("HEIF デコード失敗: ") + err.message;
-        return nullptr;
-    }
+    if (err.code != heif_error_Ok) return toResult(err);
     const int w = heif_image_get_width(decoded.p, heif_channel_interleaved);
     const int h = heif_image_get_height(decoded.p, heif_channel_interleaved);
     int stride = 0;
     const uint8_t* src = heif_image_get_plane_readonly(decoded.p, heif_channel_interleaved, &stride);
     if (!src || w <= 0 || h <= 0) {
-        error = "HEIF デコード失敗: 画素を取り出せません";
-        return nullptr;
+        return {heif_error_Decoder_plugin_error, heif_suberror_Unspecified, "画素を取り出せません"};
     }
     auto img = std::make_shared<Image>();
     img->width = w;
@@ -391,6 +483,24 @@ std::shared_ptr<Image> decodeHeif(const ByteView& data, std::string& error) {
     for (int y = 0; y < h; ++y) {
         std::memcpy(&img->pixels[static_cast<size_t>(y) * w * 4], src + static_cast<size_t>(y) * stride,
                     static_cast<size_t>(w) * 4);
+    }
+    out = std::move(img);
+    return {};
+}
+
+// 回転・反転（irot / imir）は libheif がデコード時に反映する。EXIF の Orientation は
+// HEIF の仕様上これと重複する情報なので、ここでは使わない
+std::shared_ptr<Image> decodeHeif(const ByteView& data, std::string& error) {
+    std::shared_ptr<Image> img;
+    HeifResult err = decodeHeifInto(data.data(), data.size(), img);
+    if (err.code == heif_error_Invalid_input && err.subcode == heif_suberror_Nonexisting_item_referenced) {
+        // 参照の不整合は libheif の版によって扱いが違うので、直したコピーで読み直す
+        std::vector<uint8_t> fixed = patchAuxReferences(data);
+        if (!fixed.empty()) err = decodeHeifInto(fixed.data(), fixed.size(), img);
+    }
+    if (err.code != heif_error_Ok) {
+        error = "HEIF デコード失敗: " + err.message;
+        return nullptr;
     }
     return img;
 }

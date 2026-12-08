@@ -16,6 +16,7 @@
 #include "file_list.h"
 #include "image_cache.h"
 #include "scale_overlay.h"
+#include "thumbnail.h"
 
 namespace fs = std::filesystem;
 
@@ -748,6 +749,8 @@ private:
 }  // namespace
 
 int main(int argc, char** argv) {
+    // サムネイル作成はファイルマネージャーから画面無しで呼ばれるので、SDL を初期化しない
+    if (argc > 1 && std::string(argv[1]) == "--thumbnail") return runThumbnailer(argc, argv);
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         std::fprintf(stderr, "SDL_Init 失敗: %s\n", SDL_GetError());
         return 1;

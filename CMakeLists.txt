@@ -28,6 +28,7 @@ file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/icon_data.cpp
 
 add_executable(iv
   src/main.cpp
+  src/thumbnail.cpp
   src/decoder.cpp
   src/file_list.cpp
   src/image_cache.cpp
