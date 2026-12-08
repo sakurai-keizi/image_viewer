@@ -60,7 +60,7 @@ bool isKnownNonImage(const fs::path& path) {
         ".zip", ".7z", ".rar", ".gz", ".tar", ".xz", ".bz2", ".zst", ".iso", ".exe", ".dll", ".so",
         ".deb", ".appimage",
         // 未対応の画像形式（拡張子で形式が分かるもの）と、画像に付随するファイル
-        ".gif", ".tif", ".tiff", ".heic", ".heif", ".avif", ".svg", ".psd", ".xcf", ".ico",
+        ".gif", ".tif", ".tiff", ".svg", ".psd", ".xcf", ".ico",
         ".raw", ".cr2", ".cr3", ".nef", ".arw", ".dng", ".orf", ".rw2", ".xmp", ".thm",
         // ソースコード等
         ".c", ".cc", ".cpp", ".h", ".hpp", ".py", ".js", ".ts", ".sh", ".css",

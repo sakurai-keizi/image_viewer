@@ -11,11 +11,14 @@ C++17 と SDL2 で作った、Linux 向けの高速・軽量な画像ビュー�
 | PNG | 16bit・パレット・グレースケール・透過に対応。ガンマ情報の無い 16bit PNG は sRGB として扱う |
 | WebP | 静止画のみ（アニメーション WebP は未対応） |
 | BMP | SDL のデコーダを使用 |
+| HEIC / HEIF | libheif（libde265）でデコード。iPhone のタイル分割された写真にも対応。10bit は 8bit に落として表示（HDR の明るさの幅は再現しない） |
+| AVIF | libheif（libaom）でデコード。透過・10bit に対応（10bit は 8bit に落として表示） |
 
 - 形式は拡張子ではなくファイル先頭のマジックナンバーで判定します。
-- JPEG・PNG・WebP の EXIF Orientation（回転・反転の 8 種類）を反映して正立表示します。
-- フォルダ内の画像は、まず拡張子 `.jpg` `.jpeg` `.jpe` `.jfif` `.png` `.webp` `.bmp`（大文字小文字は区別しない）で見分けます。
-- 拡張子が無い・見慣れない拡張子のファイルは、裏のスレッドで先頭 12 バイトを読んで判定し、画像なら左右キーの一覧に加えます。表示は拡張子で分かった画像だけで先に始めるので、判定が終わるまでの短い間はそれらのファイルが一覧に出ません（キャッシュに無いファイル 5000 件で約 0.8 秒）。`.txt` `.mp4` `.pdf` `.zip` や未対応の画像形式（`.gif` `.heic` など）のように、明らかに対象外の拡張子は判定しません。
+- JPEG・PNG・WebP の EXIF Orientation（回転・反転の 8 種類）を反映して正立表示します。HEIC・AVIF はファイル内の回転・反転情報（`irot` / `imir`）を libheif が反映します（EXIF の Orientation は重ねて適用しません）。
+- HEIC は JPEG よりデコードが重く、実測で 12MP が JPEG 約 0.13 秒に対し約 0.8 秒、24MP が約 0.22 秒に対し約 1.6 秒でした（タイル分割されていない画像の場合。AVIF は JPEG の約 2〜2.6 倍）。先読みが追いついていれば左右キーでの切り替えは待たずに済みますが、1 枚目の表示と速い連続送りでは待ち時間が出ます。
+- フォルダ内の画像は、まず拡張子 `.jpg` `.jpeg` `.jpe` `.jfif` `.png` `.webp` `.bmp` `.heic` `.heif` `.hif` `.avif`（大文字小文字は区別しない）で見分けます。
+- 拡張子が無い・見慣れない拡張子のファイルは、裏のスレッドで先頭 12 バイトを読んで判定し、画像なら左右キーの一覧に加えます。表示は拡張子で分かった画像だけで先に始めるので、判定が終わるまでの短い間はそれらのファイルが一覧に出ません（キャッシュに無いファイル 5000 件で約 0.8 秒）。`.txt` `.mp4` `.pdf` `.zip` や未対応の画像形式（`.gif` `.tiff` など）のように、明らかに対象外の拡張子は判定しません。
 - 起動時やドロップで直接開いたファイルは、拡張子に関係なく中身で判定して開きます（例: 中身が JPEG の `photo.txt`）。
 - GPU テクスチャの上限（多くの環境で 16384px）を超える画像は、上限に収まるよう縮小して読み込みます。JPEG は DCT 段階で縮小するため高速です。
 
@@ -108,7 +111,7 @@ C++17 と SDL2 で作った、Linux 向けの高速・軽量な画像ビュー�
 Ubuntu 24.04 での例です。
 
 ```sh
-sudo apt install build-essential cmake pkg-config libsdl2-dev libjpeg-turbo8-dev libpng-dev libwebp-dev
+sudo apt install build-essential cmake pkg-config libsdl2-dev libjpeg-turbo8-dev libpng-dev libwebp-dev libheif-dev
 cmake -S . -B build
 cmake --build build -j
 ./build/iv [画像ファイルまたはフォルダ]
@@ -140,12 +143,12 @@ Exec=/home/<ユーザー名>/.local/bin/iv %f
 Icon=iv
 Terminal=false
 Categories=Graphics;Viewer;
-MimeType=image/jpeg;image/png;image/webp;image/bmp;
+MimeType=image/jpeg;image/png;image/webp;image/bmp;image/heic;image/heif;image/avif;
 StartupNotify=false
 StartupWMClass=iv
 ```
 
-既定の画像ビューワーにする場合は、`xdg-mime default iv.desktop image/jpeg image/png image/webp image/bmp` を実行します。
+既定の画像ビューワーにする場合は、`xdg-mime default iv.desktop image/jpeg image/png image/webp image/bmp image/heic image/heif image/avif` を実行します。
 
 `assets/iv.png` は 128px なので、それより大きいサイズは拡大になります。大きいサイズを綺麗に出したい場合は、元のアイコン画像から縮小して作ってください。
 
@@ -162,6 +165,6 @@ StartupWMClass=iv
 
 ## 制限事項
 
-- GIF・アニメーション WebP・AVIF・HEIC・TIFF には対応していません。
+- GIF・アニメーション WebP・アニメーション AVIF（画像シーケンス）・TIFF には対応していません。HEIC / AVIF は主画像だけを表示し、深度マップや連写の他のコマは表示しません。
 - 縮小表示も Nearest Neighbor かバイリニアのみ（ミップマップ無し）のため、大きく縮小すると細かい模様にジャギーやちらつきが出ます。Nearest Neighbor では特に目立ちます。
 - 動作確認は Ubuntu 24.04（GNOME / X11）でのみ行っています。

@@ -18,7 +18,7 @@ struct Image {
 // 拡張子から対応形式かどうかを判定する
 bool isSupportedImage(const std::filesystem::path& path);
 
-// ファイル先頭のマジックナンバーで、対応形式（JPEG / PNG / WebP / BMP）かどうかを判定する。
+// ファイル先頭のマジックナンバーで、対応形式（JPEG / PNG / WebP / BMP / HEIC / AVIF）かどうかを判定する。
 // 拡張子が無い・違うファイル用。先頭 12 バイトだけを読む
 bool hasSupportedSignature(const std::filesystem::path& path);
 

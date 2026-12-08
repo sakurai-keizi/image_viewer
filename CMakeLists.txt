@@ -14,6 +14,7 @@ pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
 pkg_check_modules(JPEG REQUIRED IMPORTED_TARGET libjpeg)
 pkg_check_modules(PNG REQUIRED IMPORTED_TARGET libpng)
 pkg_check_modules(WEBP REQUIRED IMPORTED_TARGET libwebp)
+pkg_check_modules(HEIF REQUIRED IMPORTED_TARGET libheif)
 
 # ウィンドウアイコンを実行ファイルに埋め込み、インストール先に依存せず表示できるようにする
 set(ICON_PNG ${CMAKE_CURRENT_SOURCE_DIR}/assets/iv.png)
@@ -35,4 +36,4 @@ add_executable(iv
 )
 target_compile_options(iv PRIVATE -Wall -Wextra)
 target_link_libraries(iv PRIVATE
-  PkgConfig::SDL2 PkgConfig::JPEG PkgConfig::PNG PkgConfig::WEBP Threads::Threads)
+  PkgConfig::SDL2 PkgConfig::JPEG PkgConfig::PNG PkgConfig::WEBP PkgConfig::HEIF Threads::Threads)

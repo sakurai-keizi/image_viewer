@@ -2,6 +2,7 @@
 
 #include <SDL.h>
 #include <png.h>
+#include <libheif/heif.h>
 #include <webp/decode.h>
 
 #include <fcntl.h>
@@ -153,7 +154,7 @@ private:
 
 std::shared_ptr<Image> decodeView(const ByteView& data, int max_dim, std::string& error);
 
-enum class Format { Unknown, Jpeg, Png, Webp, Bmp };
+enum class Format { Unknown, Jpeg, Png, Webp, Bmp, Heif };
 
 // 判定に必要な先頭バイト数
 constexpr size_t kSignatureBytes = 12;
@@ -164,6 +165,14 @@ Format detectFormat(const uint8_t* d, size_t n) {
     if (n >= 8 && std::memcmp(d, "\x89PNG\r\n\x1a\n", 8) == 0) return Format::Png;
     if (n >= 12 && std::memcmp(d, "RIFF", 4) == 0 && std::memcmp(d + 8, "WEBP", 4) == 0) return Format::Webp;
     if (n >= 2 && d[0] == 'B' && d[1] == 'M') return Format::Bmp;
+    if (n >= 12 && std::memcmp(d + 4, "ftyp", 4) == 0) {
+        // HEIC / AVIF は ISO BMFF の ftyp ボックスの major brand で見分ける（MP4 動画も ftyp で始まるため）
+        static const char* const kBrands[] = {"heic", "heix", "heim", "heis", "hevc", "hevx",
+                                              "mif1", "msf1", "avif", "avis"};
+        for (const char* b : kBrands) {
+            if (std::memcmp(d + 8, b, 4) == 0) return Format::Heif;
+        }
+    }
     return Format::Unknown;
 }
 
@@ -335,6 +344,53 @@ std::shared_ptr<Image> decodeWebp(const ByteView& data, std::string& error) {
                             w * 4)) {
         error = "WebP デコード失敗（アニメーション WebP は未対応）";
         return nullptr;
+    }
+    return img;
+}
+
+// ---- HEIC / AVIF (libheif) ----
+
+// 回転・反転（irot / imir）は libheif がデコード時に反映する。EXIF の Orientation は
+// HEIF の仕様上これと重複する情報なので、ここでは使わない
+std::shared_ptr<Image> decodeHeif(const ByteView& data, std::string& error) {
+    struct Ctx {
+        heif_context* p = heif_context_alloc();
+        ~Ctx() { heif_context_free(p); }
+    } ctx;
+    struct Handle {
+        heif_image_handle* p = nullptr;
+        ~Handle() { heif_image_handle_release(p); }
+    } handle;
+    struct Decoded {
+        heif_image* p = nullptr;
+        ~Decoded() { heif_image_release(p); }
+    } decoded;
+
+    heif_error err = heif_context_read_from_memory_without_copy(ctx.p, data.data(), data.size(), nullptr);
+    if (err.code == heif_error_Ok) err = heif_context_get_primary_image_handle(ctx.p, &handle.p);
+    if (err.code == heif_error_Ok) {
+        err = heif_decode_image(handle.p, &decoded.p, heif_colorspace_RGB, heif_chroma_interleaved_RGBA,
+                                nullptr);
+    }
+    if (err.code != heif_error_Ok) {
+        error = std::string("HEIF デコード失敗: ") + err.message;
+        return nullptr;
+    }
+    const int w = heif_image_get_width(decoded.p, heif_channel_interleaved);
+    const int h = heif_image_get_height(decoded.p, heif_channel_interleaved);
+    int stride = 0;
+    const uint8_t* src = heif_image_get_plane_readonly(decoded.p, heif_channel_interleaved, &stride);
+    if (!src || w <= 0 || h <= 0) {
+        error = "HEIF デコード失敗: 画素を取り出せません";
+        return nullptr;
+    }
+    auto img = std::make_shared<Image>();
+    img->width = w;
+    img->height = h;
+    img->pixels.resize(static_cast<size_t>(w) * h * 4);
+    for (int y = 0; y < h; ++y) {
+        std::memcpy(&img->pixels[static_cast<size_t>(y) * w * 4], src + static_cast<size_t>(y) * stride,
+                    static_cast<size_t>(w) * 4);
     }
     return img;
 }
@@ -512,7 +568,8 @@ bool isSupportedImage(const fs::path& path) {
     std::transform(ext.begin(), ext.end(), ext.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return ext == ".jpg" || ext == ".jpeg" || ext == ".jpe" || ext == ".jfif" || ext == ".png" ||
-           ext == ".webp" || ext == ".bmp";
+           ext == ".webp" || ext == ".bmp" || ext == ".heic" || ext == ".heif" || ext == ".hif" ||
+           ext == ".avif";
 }
 
 bool hasSupportedSignature(const fs::path& path) {
@@ -578,6 +635,9 @@ std::shared_ptr<Image> decodeView(const ByteView& data, int max_dim, std::string
             break;
         case Format::Bmp:
             img = decodeBmp(data, error);
+            break;
+        case Format::Heif:
+            img = decodeHeif(data, error);
             break;
         case Format::Unknown:
             error = "未対応の形式です";
